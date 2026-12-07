@@ -1,4 +1,3 @@
-//改用register tilling
 //让一个thread复用shared memroy获取的数据
 
 #include <cmath>
@@ -54,7 +53,7 @@ void cpu_sgemm(float *A_ptr,float *B_ptr, float *C_ptr,const int M, const int N 
     }
     return ;
 }
-//baselin 一个thread 负责TILE块的两个元素
+//TILE是BLOCK的2倍
 template<int TILE>
 __global__  void  sgemm_register(
     float *A,float *B,float *C,
@@ -62,53 +61,58 @@ __global__  void  sgemm_register(
 {
     __shared__ float As[TILE][TILE];
     __shared__ float Bs[TILE][TILE];
+    //计算要搬运的数据坐标
+    int tdx = threadIdx.x;
+    int tdy = threadIdx.y;
+    int thread_id = tdy*blockDim.x+tdx;
+    int threads_per_block = blockDim.y*blockDim.x;
+    int row_base = blockIdx.y*TILE;
+    int col_base = blockIdx.x*TILE;
+    //每个线程负责四条横带中的同一位置
+    const int tile_row = thread_id / TILE;
+    const int tile_col = thread_id % TILE;
+    const int row_step = threads_per_block / TILE;
+    float sum0 = 0.f;
     float sum1 = 0.f;
     float sum2 = 0.f;
-    int tx = threadIdx.x,ty = threadIdx.y;
-    //C矩阵元素所在的位置
-    int row = ty + blockIdx.y*blockDim.y;
-    int col1 = tx + blockIdx.x*blockDim.x;
-    int col2 = col1+1;
-    //每次只考虑一个TILE块
-    for(int blk=0;blk < (k+TILE-1)/TILE;blk++)//遍历每一块
+    float sum3 = 0.f;
+    //搬运A B 数据
+    for(int tile_idx=0;tile_idx*TILE<k;tile_idx++)
     {
-    
-        //TILE块内部坐标
-        int A_row = row;
-        int A_col = blk*TILE + tx;
-        int B_row = blk*TILE + ty;
-        int B_col = col1;
-
-        //每个线程负责一个元素的搬运
-        if(A_row < m && A_col < k)As[ty][tx] = A[A_row*k+A_col];
-        else As[ty][tx] = 0.f;
-        
-        if(B_row < k && B_col < n)Bs[ty][tx] = B[B_row*n+B_col];
-        else Bs[ty][tx] =0.f;
-        __syncthreads();
-        
-        //tx为偶数的thread负责计算
-        if(tx%2==0)
+        int k_base = tile_idx*TILE;
+        for (int idx = thread_id; idx < TILE * TILE; idx += threads_per_block) 
         {
-            for(int i=0;i<TILE;i++)
-            {
-                float a = As[ty][i];
-                float b1 = Bs[i][tx];
-                float b2 = Bs[i][tx+1];
-                sum1 += a*b1;
-                sum2 += a*b2;
-            }
+            const int r = idx / TILE;
+            const int c = idx % TILE;
+
+            const int a_row = row_base + r;
+            const int a_col = k_base + c;
+            const int b_row = k_base + r;
+            const int b_col = col_base + c;
+
+            As[r][c] = a_row < m && a_col < k ? A[a_row * k + a_col] : 0.0f;
+            Bs[r][c] = b_row < k && b_col < n ? B[b_row * n + b_col] : 0.0f;
         }
         
+
+        //搬运完毕进行计算
+        __syncthreads();
+
+        for(int i=0;i<TILE;i++)
+        {
+            sum0 += As[tile_row][i]*Bs[i][tile_col];
+            sum1 += As[tile_row+row_step][i]*Bs[i][tile_col];
+            sum2 += As[tile_row+2*row_step][i]*Bs[i][tile_col];
+            sum3 += As[tile_row+3*row_step][i]*Bs[i][tile_col];
+        }
         __syncthreads();
     }
-    if(tx%2==0)
-    {
-        //存储
-        if(row<m&&col1<n) C[row*n+col1]=sum1;
-        if(row<m&&col2<n) C[row*n+col2]=sum2;
-    }
-    
+    const int row = row_base + tile_row;
+    const int col = col_base + tile_col;
+    if(row<m&&col<n)C[row*n+col]=sum0;
+    if(row+row_step<m&&col<n)C[(row+row_step)*n+col]=sum1;
+    if(row+2*row_step<m&&col<n)C[(row+2*row_step)*n+col]=sum2;
+    if(row+3*row_step<m&&col<n)C[(row+3*row_step)*n+col]=sum3;
 }
 
 
@@ -144,10 +148,12 @@ int main()
 
     cpu_sgemm(matrix_A_host,matrix_B_host,matrix_C_host_cpu_calc,m,n,k);
 
-    constexpr int BLOCK = 16;
+    constexpr int TILE = 16;
+    constexpr int BLOCK = TILE/2; 
+    //一个线程负责四个位置的计算
     dim3 block(BLOCK,BLOCK);
-    dim3 grid((n+BLOCK-1)/BLOCK,(m+BLOCK-1)/BLOCK);
-    sgemm_register<BLOCK><<<grid,block>>>(matrix_A_device,matrix_B_device,matrix_C_device,m,n,k);
+    dim3 grid((n+TILE-1)/TILE,(m+TILE-1)/TILE);
+    sgemm_register<TILE><<<grid,block>>>(matrix_A_device,matrix_B_device,matrix_C_device,m,n,k);
 
     cudaMemcpy(matrix_C_host_gpu_calc,matrix_C_device,mem_size_C,cudaMemcpyDeviceToHost);
 
