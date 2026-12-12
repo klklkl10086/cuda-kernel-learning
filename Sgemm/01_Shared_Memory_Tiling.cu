@@ -52,7 +52,7 @@ void cpu_sgemm(float *A_ptr,float *B_ptr, float *C_ptr,const int M, const int N 
     return ;
 }
 template<int TILE>
-__global__  void  sgemm_shared(
+__global__  void  sgemm_v1_shared(
     float *A,float *B,float *C,
     const int m,const int n,const int k)
 {
@@ -128,7 +128,7 @@ int main()
     constexpr int BLOCK = 16;
     dim3 block(BLOCK,BLOCK);
     dim3 grid((n+BLOCK-1)/BLOCK,(m+BLOCK-1)/BLOCK);
-    sgemm_shared<BLOCK><<<grid,block>>>(matrix_A_device,matrix_B_device,matrix_C_device,m,n,k);
+    sgemm_v1_shared<BLOCK><<<grid,block>>>(matrix_A_device,matrix_B_device,matrix_C_device,m,n,k);
 
     cudaMemcpy(matrix_C_host_gpu_calc,matrix_C_device,mem_size_C,cudaMemcpyDeviceToHost);
 

@@ -1,5 +1,5 @@
-//让一个thread复用shared memroy获取的数据
-
+//float4增加访存速度
+//解决4-way bank conflict
 #include <cmath>
 #include <algorithm>
 #include <cstring>
@@ -53,22 +53,24 @@ void cpu_sgemm(float *A_ptr,float *B_ptr, float *C_ptr,const int M, const int N 
     }
     return ;
 }
-//TILE是BLOCK的2倍
+
+//一次性搬运连续存放的4个float
+//计算还是按照原来4*1的格局进行计算
 template<int TILE>
-__global__  void  sgemm_register(
+__global__  void  sgemm_v3_float4(
     float *A,float *B,float *C,
     const int m,const int n,const int k)
 {
-    __shared__ float As[TILE][TILE];
-    __shared__ float Bs[TILE][TILE];
-    //计算要搬运的数据坐标
-    int tdx = threadIdx.x;
-    int tdy = threadIdx.y;
-    int thread_id = tdy*blockDim.x+tdx;
+    __shared__ __align__(16) float As[TILE][TILE];
+    __shared__ __align__(16) float Bs[TILE][TILE];
+    
+    int thread_id = threadIdx.y*blockDim.x+threadIdx.x;
     int threads_per_block = blockDim.y*blockDim.x;
+
     int row_base = blockIdx.y*TILE;
     int col_base = blockIdx.x*TILE;
-    //每个线程负责四条横带中的同一位置
+    
+    //每个线程负责计算四条横带中的同一位置
     const int tile_row = thread_id / TILE;
     const int tile_col = thread_id % TILE;
     const int row_step = threads_per_block / TILE;
@@ -76,26 +78,38 @@ __global__  void  sgemm_register(
     float sum1 = 0.f;
     float sum2 = 0.f;
     float sum3 = 0.f;
-    //搬运A B 数据
+
+    const int idx = thread_id*4;
+    //在一个TILE块内
+    const int r = idx/TILE;
+    const int c = idx%TILE;
+    //搬运A B 数据一次搬运4个连续的float
     for(int tile_idx=0;tile_idx*TILE<k;tile_idx++)
     {
         int k_base = tile_idx*TILE;
-        for (int idx = thread_id; idx < TILE * TILE; idx += threads_per_block) 
-        {
-            const int r = idx / TILE;
-            const int c = idx % TILE;
 
-            const int a_row = row_base + r;
-            const int a_col = k_base + c;
-            const int b_row = k_base + r;
-            const int b_col = col_base + c;
+        const int a_row = row_base + r;
+        const int a_col = k_base+c;
+        const int b_row = k_base + r;
+        const int b_col = col_base + c;
 
-            As[r][c] = a_row < m && a_col < k ? A[a_row * k + a_col] : 0.0f;
-            Bs[r][c] = b_row < k && b_col < n ? B[b_row * n + b_col] : 0.0f;
+        float4 a = make_float4(0.f,0.f,0.f,0.f);
+        float4 b = make_float4(0.f,0.f,0.f,0.f);
+
+        if(a_row<m&&a_col+3<k){
+            a = *reinterpret_cast<const float4*>(A+a_row*k+a_col);
+            //把一个指针重新解释为指向 const float4 的指针。
         }
-        
-
-        //搬运完毕进行计算
+        if(b_row<k&&b_col+3<n){
+            b = *reinterpret_cast<const float4*>(B+b_row*n+b_col);
+        }
+        //合并成一条128-bit即16B写入指令。
+        //shared memory最多128B,因此一次事务最多有8个lane进行操作,
+        //正好对应bank0-31,一次事务内不会出现bank conflict
+        *reinterpret_cast<float4*>(&As[r][c]) = a;
+        *reinterpret_cast<float4*>(&Bs[r][c]) = b;
+    
+        //搬运完毕
         __syncthreads();
 
         for(int i=0;i<TILE;i++)
@@ -153,13 +167,13 @@ int main()
     //一个线程负责四个位置的计算
     dim3 block(BLOCK,BLOCK);
     dim3 grid((n+TILE-1)/TILE,(m+TILE-1)/TILE);
-    sgemm_register<TILE><<<grid,block>>>(matrix_A_device,matrix_B_device,matrix_C_device,m,n,k);
+    sgemm_v3_float4<TILE><<<grid,block>>>(matrix_A_device,matrix_B_device,matrix_C_device,m,n,k);
 
     cudaMemcpy(matrix_C_host_gpu_calc,matrix_C_device,mem_size_C,cudaMemcpyDeviceToHost);
 
     float diff = check(m,n,matrix_C_host_cpu_calc,matrix_C_host_gpu_calc);
 
-    std::cout<<diff<<std::endl;
+    std::cout << "sgemm_v3_float4: " << diff << std::endl;
     free(matrix_A_host);
     free(matrix_B_host);
     free(matrix_C_host_cpu_calc);
@@ -171,3 +185,4 @@ int main()
 
     return 0;
 }
+
