@@ -159,6 +159,7 @@ __global__  void  sgemm_v2_register(
 
         for(int i=0;i<TILE;i++)
         {
+            //读取4个As 1个Bs进行4次计算
             sum0 += As[tile_row][i]*Bs[i][tile_col];
             sum1 += As[tile_row+row_step][i]*Bs[i][tile_col];
             sum2 += As[tile_row+2*row_step][i]*Bs[i][tile_col];
