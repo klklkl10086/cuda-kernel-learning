@@ -1,66 +1,23 @@
 //使用register模拟二级缓存
 //让一个thread复用shared memroy获取的数据
-
+/*
+存在bank conflict
+采取padding的方式进行解决
+*/
 #include <cmath>
 #include <algorithm>
 #include <cstring>
 #include <cstdlib>
 #include <stdio.h>
-#include <cuda_runtime.h>
-#include <iostream>
-#define A(i,j) a[(i)*n+(j)]
-
-void random_matrix(int m,int n,float*a)
-{
-    for(int i=0;i<m;i++)
-        for(int j=0;j<n;j++)
-#if 1
-            A(i,j) = 2.0*(float)drand48()-1.0;//drand48() 产生 [0.0, 1.0) 的随机数
-#else
-            A(i,j)=(j-i)%3;
-#endif
-}
-
-float check(int m,int n,float *a,float *b)
-{
-    float max_diff = 0.0,diff=0.0;
-    for(int i=0;i<m;i++)
-    {
-        for(int j=0;j<n;j++)
-        {
-            diff = abs(a[i*n+j]-b[i*n+j]);
-            max_diff = max(max_diff,diff);
-            if(max_diff>0.05f)
-            {
-                printf("\n error\n");
-                return max_diff;
-            }
-        }
-    }
-    return max_diff;
-}
-void cpu_sgemm(float *A_ptr,float *B_ptr, float *C_ptr,const int M, const int N ,const int K) // M*K  K*N  M*N
-{
-    //遍历结果矩阵的每一个元素
-    for(int i=0;i<M;i++)
-    {
-        for(int j=0;j<N;j++)
-        {
-            for(int idx=0;idx<K;idx++)
-            {
-                C_ptr[i*N+j]+=A_ptr[i*K+idx]*B_ptr[idx*N+j];
-            }
-        }
-    }
-    return ;
-}
+#include<cuda_runtime.h>
+#include "tool_function.cuh"
 //每个线程负责4*4的答案区域
 template<int TILE>
 __global__  void  sgemm_v4_outer_product(
     float *A,float *B,float *C,
     const int m,const int n,const int k)
 {
-    __shared__ float As[TILE][TILE];
+    __shared__ float As[TILE][TILE+4];//防止bank conflict
     __shared__ float Bs[TILE][TILE];
     //计算要搬运的数据坐标
     int thread_id = threadIdx.y*blockDim.x+threadIdx.x;
@@ -97,6 +54,7 @@ __global__  void  sgemm_v4_outer_product(
         
         //搬运完毕进行计算
         __syncthreads();
+        #pragma unroll 4
        for(int kk=0;kk<TILE;kk++)
        {
          float a_tmp[4],b_tmp[4];
